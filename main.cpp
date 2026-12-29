@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <termios.h>
 
 constexpr float volume = 30.0f;
 constexpr float speed = 1.0f;
@@ -38,7 +39,8 @@ constexpr float FONT_CORRECTION = 2.76f; // フォントアスペクト比補正
 constexpr int MAX_RENDER_WIDTH = 4000;   // 描画幅上限（ターミナル描画速度の限界）
 constexpr int COLOR_TOLERANCE = 0; // 余裕があるときのチャンネル差の許容値（0で元の色そのまま）
 constexpr int MAX_COLOR_TOLERANCE = 20; // 重いフレームで許容値を上げる上限（COLOR_TOLERANCEと同じ値で自動調整なし）
-constexpr double SEND_TIME_RATIO = 0.5; // 1フレームの時間のうち端末への送信に使う割合（上げると高画質、下げると滑らか）
+constexpr double MIN_SEND_TIME_RATIO = 0.5;  // 1フレームの時間のうち端末への送信に使う割合（上げると高画質、下げると滑らか）
+constexpr double MAX_SEND_TIME_RATIO = 0.65; // 端末に余裕があるときの上限（MINと同じ値で自動調整なし）
 constexpr size_t FRAME_RING_CAPACITY = 64; // SPSCリングバッファ容量
 
 const bool is_debug = true; // デバッグモード
@@ -48,9 +50,34 @@ std::atomic<bool> stop_requested{false};
 static_assert(std::atomic<bool>::is_always_lock_free, "シグナルハンドラで使うためロックフリーが必要");
 volatile std::sig_atomic_t received_signal = 0;
 
+// 再生中だけ端末の出力変換（改行をCRLFにする等）を切り、送信を軽くする。出力は改行を含まないので表示は変わらない。
+class RawOutput {
+public:
+    void enable() {
+        // バックグラウンドで設定を変えると停止させられるため、前面にいるときだけ行う
+        if (tcgetpgrp(STDOUT_FILENO) != getpgrp() || tcgetattr(STDOUT_FILENO, &original_) != 0) return;
+        if (!(original_.c_oflag & OPOST)) return;
+        termios raw = original_;
+        raw.c_oflag &= ~static_cast<tcflag_t>(OPOST);
+        enabled_ = 1; // 変更直後にシグナルが来ても戻せるよう先に記録する
+        if (tcsetattr(STDOUT_FILENO, TCSANOW, &raw) != 0) enabled_ = 0;
+    }
+    // シグナルハンドラからも呼ぶ
+    void restore() {
+        if (!enabled_) return;
+        enabled_ = 0;
+        tcsetattr(STDOUT_FILENO, TCSANOW, &original_);
+    }
+private:
+    termios original_{};
+    volatile std::sig_atomic_t enabled_ = 0;
+};
+RawOutput raw_output;
+
 // 1回目は通常の終了処理で端末の設定を戻す。端末が詰まって終われないときは2回目で強制終了する。
 extern "C" void handleStopSignal(int signal_number) {
     if (received_signal != 0) {
+        raw_output.restore();
         std::signal(signal_number, SIG_DFL);
         std::raise(signal_number);
         return;
@@ -440,7 +467,7 @@ size_t encodeCellDiff(const cv::Mat& frame, std::vector<CellColor>& screen,
 // 粗く描いたセルは、次に低い許容差で比較したとき自然に描き直される。
 class AdaptiveEncoder {
 public:
-    explicit AdaptiveEncoder(double frame_ms) : target_ms_(frame_ms * SEND_TIME_RATIO) {
+    explicit AdaptiveEncoder(double frame_ms) : frame_ms_(frame_ms) {
         levels_.push_back(COLOR_TOLERANCE);
         for (int t : {1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 25, 30, 40})
             if (t > COLOR_TOLERANCE && t < MAX_COLOR_TOLERANCE) levels_.push_back(t);
@@ -481,21 +508,31 @@ public:
     // バッファに吸収されただけの短い書き込みは端末の速度を表さないため除く
     void recordWrite(size_t bytes, double ms) {
         if (ms < 2.0) return;
+        // 1フレームの時間を超えたら送信時間の割合をすぐ下げ、予算近くまで送れている間だけ少しずつ上げる。
+        // 小さいフレームは余裕の証拠にならないので上げる判断には使わない
+        const double ratio = ratio_.load(std::memory_order_relaxed);
+        if (ms > frame_ms_) {
+            ratio_.store(std::max(MIN_SEND_TIME_RATIO, ratio - 0.03), std::memory_order_relaxed);
+        } else if (bytes > budget() * 0.7) {
+            ratio_.store(std::min(MAX_SEND_TIME_RATIO, ratio + 0.002), std::memory_order_relaxed);
+        }
         avg_bytes_ += (bytes - avg_bytes_) * 0.1;
         avg_ms_ += (ms - avg_ms_) * 0.1;
         bytes_per_ms_.store(avg_bytes_ / avg_ms_, std::memory_order_relaxed);
     }
 
     size_t budget() const {
-        return static_cast<size_t>(bytes_per_ms_.load(std::memory_order_relaxed) * target_ms_);
+        return static_cast<size_t>(bytes_per_ms_.load(std::memory_order_relaxed) * frame_ms_ * sendTimeRatio());
     }
+    double sendTimeRatio() const { return ratio_.load(std::memory_order_relaxed); }
     int tolerance() const { return used_; }
 
 private:
     static constexpr int HOLD_FRAMES = 3;
-    double target_ms_;
+    double frame_ms_;
     double avg_bytes_ = 1e6, avg_ms_ = 10; // 初期値は100MB/s。書き込みスレッド専用
     std::atomic<double> bytes_per_ms_{1e5};
+    std::atomic<double> ratio_{MIN_SEND_TIME_RATIO};
     std::vector<int> levels_;
     size_t level_ = 0;
     int used_ = COLOR_TOLERANCE, hold_ = 0;
@@ -812,6 +849,7 @@ int main(int argc, char* argv[]) {
     }
     // カーソル非表示・画面クリア・自動折り返し無効
     const std::string setup = fmt::format("\033[0m\033[2J\033[H\033[?25l\033[1;{}r\033[?7l", display_rows_count);
+    raw_output.enable();
     if (!writeAll(STDOUT_FILENO, setup.data(), setup.size())) stop_requested.store(true);
     const auto start_time = std::chrono::steady_clock::now();
     if (music) music->play();
@@ -932,9 +970,9 @@ int main(int argc, char* argv[]) {
             total_bytes += frame.patch_bytes;
             total_write_ms += write_ms;
             max_write_ms = std::max(max_write_ms, write_ms);
-            if (is_debug) fmt::print(fp, "[DISPLAY] frame={} pts={:.6f} media={:.6f} patch_bytes={} write_ms={:.3f} drops={} tol={} budget={} encode_ms={:.3f}\n",
+            if (is_debug) fmt::print(fp, "[DISPLAY] frame={} pts={:.6f} media={:.6f} patch_bytes={} write_ms={:.3f} drops={} tol={} budget={} encode_ms={:.3f} ratio={:.3f}\n",
                                      frame.index, frame.pts, display_media, frame.patch_bytes, write_ms, frame.dropped,
-                                     frame.tolerance, frame.budget, frame.encode_ms);
+                                     frame.tolerance, frame.budget, frame.encode_ms, encoder.sendTimeRatio());
             if (!written) break;
         }
         stop_requested.store(true, std::memory_order_release);
@@ -949,6 +987,7 @@ int main(int argc, char* argv[]) {
     if (music) music->stop();
     const std::string restore = "\033[?2026l\033[?25h\033[r\033[?7h\033[0m\033[2J\033[H";
     writeAll(STDOUT_FILENO, restore.data(), restore.size());
+    raw_output.restore();
     fmt::print(fp, "end\n");
     fclose(fp);
     return received_signal != 0 ? 128 + received_signal : 0;
