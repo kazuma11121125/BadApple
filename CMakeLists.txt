@@ -42,6 +42,7 @@ endif()
 include_directories(${OpenCV_INCLUDE_DIRS})
 
 add_executable(Bad-Apple main.cpp)
+target_compile_features(Bad-Apple PRIVATE cxx_std_17)
 
 target_link_libraries(Bad-Apple ${OpenCV_LIBRARIES})
 target_link_libraries(Bad-Apple sfml-audio)

@@ -1,71 +1,88 @@
-#define _GNU_SOURCE
 #include <iostream>
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
-#include <string_view>
 #include <vector>
 #include <string>
 #include <unistd.h>
-#include <ctime>
 #include <opencv2/opencv.hpp>
 #include <SFML/Audio.hpp>
 #include <thread>
+#include <mutex>
 #include <chrono>
-#include <emmintrin.h>
-#include <omp.h>
 #include <atomic>
+#include <omp.h>
 #include <fmt/core.h>
 #include <sys/ioctl.h>
-#include <sys/uio.h>
+#include <poll.h>
+#include <cerrno>
+#include <cmath>
+#include <csignal>
+#include <charconv>
+#include <utility>
 #include <fcntl.h>
-#include <unistd.h>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <cstdlib>
+#include <sys/stat.h>
+#include <sys/wait.h>
 
 constexpr float volume = 30.0f;
 constexpr float speed = 1.0f;
 constexpr float sleep_value = -1;//待機時間
 const std::string FILENAME = "tadakimi.mp4"; // 動画ファイル名
-const std::string FILENAME_MJPEG = "tadakimi_mjpeg.avi"; // MJPEGキャッシュファイル名
 constexpr float FONT_CORRECTION = 2.76f; // フォントアスペクト比補正
 constexpr int MAX_RENDER_WIDTH = 4000;   // 描画幅上限（ターミナル描画速度の限界）
-constexpr size_t FRAME_RING_CAPACITY = 512; // SPSCリングバッファ容量
+constexpr int COLOR_TOLERANCE = 0; // 余裕があるときのチャンネル差の許容値（0で元の色そのまま）
+constexpr int MAX_COLOR_TOLERANCE = 20; // 重いフレームで許容値を上げる上限（COLOR_TOLERANCEと同じ値で自動調整なし）
+constexpr double SEND_TIME_RATIO = 0.5; // 1フレームの時間のうち端末への送信に使う割合（上げると高画質、下げると滑らか）
+constexpr size_t FRAME_RING_CAPACITY = 64; // SPSCリングバッファ容量
 
 const bool is_debug = true; // デバッグモード
 
-// ─── SPSC リングバッファ（vector<string> 行配列を直接転送、連結なし） ────────
-class SpscFrameRing {
+struct TimedFrame {
+    cv::Mat image;
+    double pts = 0;
+    size_t index = 0;
+};
+
+// 変換済みで書き込みを待つ1フレーム分の出力
+struct EncodedFrame {
+    std::string packet;
+    double pts = 0, encode_ms = 0;
+    size_t index = 0, patch_bytes = 0, dropped = 0, budget = 0;
+    int tolerance = 0;
+};
+
+// ─── SPSC リングバッファ（要素をswapで転送。実容量は capacity-1） ────────
+template <class T>
+class SpscRing {
 public:
-    explicit SpscFrameRing(size_t capacity)
+    explicit SpscRing(size_t capacity)
         : buf_(capacity), cap_(capacity) {}
 
-    // 各スロットの各行バッファを事前確保
-    void reserve_all(size_t row_count, size_t bytes_per_row) {
-        for (auto& rows : buf_) {
-            rows.resize(row_count);
-            for (auto& s : rows) s.reserve(bytes_per_row);
-        }
+    // 使用開始前に全スロットを初期化する（独立した画像バッファの事前確保用）
+    template <class F>
+    void init_all(F&& init) {
+        for (auto& slot : buf_) init(slot);
     }
 
-    // item の中身をリングの空きスロットと swap（コピーなし）
-    bool try_push(std::vector<std::string>& item) {
+    bool try_push(T& item) {
         const size_t head = head_.load(std::memory_order_relaxed);
         const size_t next = inc(head);
-        if (next == tail_.load(std::memory_order_acquire)) {
-            return false; // full
-        }
-        buf_[head].swap(item);
+        if (next == tail_.load(std::memory_order_acquire)) return false;
+        std::swap(buf_[head], item);
         head_.store(next, std::memory_order_release);
         return true;
     }
 
-    // out とリングの先頭スロットを swap（コピーなし）
-    bool try_pop(std::vector<std::string>& out) {
+    bool try_pop(T& out) {
         const size_t tail = tail_.load(std::memory_order_relaxed);
-        if (tail == head_.load(std::memory_order_acquire)) {
-            return false; // empty
-        }
-        out.swap(buf_[tail]);
+        if (tail == head_.load(std::memory_order_acquire)) return false;
+        std::swap(out, buf_[tail]);
         tail_.store(inc(tail), std::memory_order_release);
         return true;
     }
@@ -77,13 +94,8 @@ public:
     }
 
 private:
-    size_t inc(size_t idx) const {
-        ++idx;
-        if (idx == cap_) idx = 0;
-        return idx;
-    }
-
-    std::vector<std::vector<std::string>> buf_;
+    size_t inc(size_t idx) const { return (idx + 1 == cap_) ? 0 : idx + 1; }
+    std::vector<T> buf_;
     const size_t cap_;
     alignas(64) std::atomic<size_t> head_{0};
     alignas(64) std::atomic<size_t> tail_{0};
@@ -91,52 +103,19 @@ private:
 
 // ターミナルサイズを取得
 int getTermHeight() {
-    struct winsize w;
+    struct winsize w{};
     ioctl(STDOUT_FILENO, TIOCGWINSZ, &w);
     return w.ws_row > 0 ? w.ws_row : 60;
 }
 
 int getTermWidth() {
-    struct winsize w;
+    struct winsize w{};
     ioctl(STDOUT_FILENO, TIOCGWINSZ, &w);
     return w.ws_col > 0 ? w.ws_col : 200;
 }
 
 inline void resize(const cv::Mat& src, cv::Mat& dst, int new_height, int new_width) {
     cv::resize(src, dst, cv::Size(new_width, new_height), 0, 0, cv::INTER_NEAREST);
-}
-
-inline uint8_t quantize_floor5_scalar(uint8_t x) {
-    return static_cast<uint8_t>(((x * 205u) >> 10) * 5u); // floor(x/5)*5 を除算なしで計算
-}
-
-// SIMDで1行分を5刻みに量子化（SSE2）
-inline void quantize_row_floor5_simd(const uint8_t* src, uint8_t* dst, size_t count) {
-    size_t i = 0;
-
-#if defined(__SSE2__)
-    const __m128i zero = _mm_setzero_si128();
-    const __m128i mul = _mm_set1_epi16(205);
-
-    for (; i + 16 <= count; i += 16) {
-        const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
-        __m128i lo = _mm_unpacklo_epi8(x, zero);
-        __m128i hi = _mm_unpackhi_epi8(x, zero);
-
-        lo = _mm_srli_epi16(_mm_mullo_epi16(lo, mul), 10);
-        hi = _mm_srli_epi16(_mm_mullo_epi16(hi, mul), 10);
-
-        lo = _mm_add_epi16(_mm_slli_epi16(lo, 2), lo); // *5
-        hi = _mm_add_epi16(_mm_slli_epi16(hi, 2), hi); // *5
-
-        const __m128i packed = _mm_packus_epi16(lo, hi);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), packed);
-    }
-#endif
-
-    for (; i < count; ++i) {
-        dst[i] = quantize_floor5_scalar(src[i]);
-    }
 }
 
 // 0〜255の整数を文字列化したルックアップテーブル（snprintf完全排除）
@@ -164,22 +143,19 @@ struct IntToStr {
 
 static constexpr IntToStr INT_STR{};
 
-inline void appendCursorMove(std::string& out, int row1based) {
-    char buf[32];
-    char* ptr = buf;
-    std::memcpy(ptr, "\033[", 2);
-    ptr += 2;
-    if (row1based >= 0 && row1based <= 255) {
-        std::memcpy(ptr, INT_STR.data[row1based], INT_STR.len[row1based]);
-        ptr += INT_STR.len[row1based];
-    } else {
-        std::string s = std::to_string(row1based);
-        std::memcpy(ptr, s.data(), s.size());
-        ptr += s.size();
-    }
-    std::memcpy(ptr, ";1H", 3);
-    ptr += 3;
-    out.append(buf, ptr - buf);
+// 座標は256以上もスタック上で文字列化する
+inline void appendNumber(std::string& out, int value) {
+    char buf[16];
+    const auto result = std::to_chars(buf, buf + sizeof(buf), value);
+    out.append(buf, result.ptr - buf);
+}
+
+inline void appendCursorMove(std::string& out, int row, int col) {
+    out.append("\033[");
+    appendNumber(out, row);
+    out.push_back(';');
+    appendNumber(out, col);
+    out.push_back('H');
 }
 
 // エスケープシーケンスを高速に組み立てる（snprintf不使用、スタックバッファによる最適化）
@@ -248,132 +224,489 @@ inline void appendBg(std::string& line, int r, int g, int b) {
 // ▀ (U+2580) の前景色=上ピクセル、背景色=下ピクセル
 static const char HALF_BLOCK[] = "\xe2\x96\x80"; // UTF-8 for ▀ (3 bytes)
 
-void processHalfBlockRow(const cv::Mat& image, int out_row, int total_out_rows,
-                         std::vector<std::string>& output) {
-    const int src_row_top = out_row * 2;
-    const int src_row_bot = src_row_top + 1;
-    const bool has_bot = src_row_bot < image.rows;
-    
-    const uint8_t* top_raw = image.ptr<uint8_t>(src_row_top);
-    const uint8_t* bot_raw = has_bot ? image.ptr<uint8_t>(src_row_bot) : nullptr;
+struct CellColor { uint32_t fg, bg; };
+constexpr uint32_t UNDRAWN = 0xFFFFFFFF;
 
-    std::string& line = output[out_row];
-    line.clear();
-    const size_t desired_capacity = static_cast<size_t>(image.cols) * 20;
-    if (line.capacity() < desired_capacity) {
-        line.reserve(desired_capacity);
+inline uint32_t packBgr(const uint8_t* pixel) {
+    return (uint32_t(pixel[2]) << 16) | (uint32_t(pixel[1]) << 8) | pixel[0];
+}
+
+inline bool colorsNear(uint32_t a, uint32_t b, int tolerance) {
+    // 未描画の白との誤一致を防ぐ
+    if (a == UNDRAWN || b == UNDRAWN) return false;
+    for (int shift : {0, 8, 16}) {
+        if (std::abs(int((a >> shift) & 255) - int((b >> shift) & 255)) > tolerance)
+            return false;
     }
-    
-    uint32_t prev_fg = 0xFFFFFFFF; // 初期値（存在しない色）
-    uint32_t prev_bg = 0xFFFFFFFF;
-    
-    for (int j = 0; j < image.cols; ++j) {
-        const int idx = j * 3;
-        uint32_t fg_b = quantize_floor5_scalar(top_raw[idx + 0]);
-        uint32_t fg_g = quantize_floor5_scalar(top_raw[idx + 1]);
-        uint32_t fg_r = quantize_floor5_scalar(top_raw[idx + 2]);
-        uint32_t fg = (fg_r << 16) | (fg_g << 8) | fg_b;
-        
-        uint32_t bg;
-        if (has_bot) {
-            uint32_t bg_b = quantize_floor5_scalar(bot_raw[idx + 0]);
-            uint32_t bg_g = quantize_floor5_scalar(bot_raw[idx + 1]);
-            uint32_t bg_r = quantize_floor5_scalar(bot_raw[idx + 2]);
-            bg = (bg_r << 16) | (bg_g << 8) | bg_b;
-        } else {
-            bg = 0;
+    return true;
+}
+
+static const char LOWER_BLOCK[] = "\xe2\x96\x84"; // UTF-8 for ▄（前景色=下、背景色=上）
+
+inline int channelOf(uint32_t color, int k) { return (color >> (8 * k)) & 255; }
+
+inline void appendSgr(std::string& out, uint32_t fg, bool set_fg, uint32_t bg, bool set_bg) {
+    const int fr = fg >> 16 & 255, fg_g = fg >> 8 & 255, fb = fg & 255;
+    const int br = bg >> 16 & 255, bg_g = bg >> 8 & 255, bb = bg & 255;
+    if (set_fg && set_bg) appendFgBg(out, fr, fg_g, fb, br, bg_g, bb);
+    else if (set_fg) appendFg(out, fr, fg_g, fb);
+    else if (set_bg) appendBg(out, br, bg_g, bb);
+}
+
+// 許容差の場所ごとの配分。なめらかな面の誤差は段差や横筋として目立ち、細かい模様の中の
+// 誤差は目立たないため、周囲の細かさに応じて許容差を配分する。
+constexpr double SMOOTH_TOLERANCE_SCALE = 0.3;  // なめらかな面での倍率
+constexpr double TEXTURE_TOLERANCE_SCALE = 1.0; // 細かい模様での倍率
+constexpr double TEXTURE_REFERENCE = 16.0;      // 倍率1になる細かさ（隣接画素の明度差の平均）
+
+// 周囲の細かさ（縦横の隣接画素との明度差を近傍で平均した値）を画素ごとに求める
+void computeTexture(const cv::Mat& frame, cv::Mat& texture) {
+    cv::Mat gray, dx = cv::Mat::zeros(frame.size(), CV_8U), dy = cv::Mat::zeros(frame.size(), CV_8U);
+    cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
+    if (gray.cols > 1)
+        cv::absdiff(gray.colRange(1, gray.cols), gray.colRange(0, gray.cols - 1), dx.colRange(0, gray.cols - 1));
+    if (gray.rows > 1)
+        cv::absdiff(gray.rowRange(1, gray.rows), gray.rowRange(0, gray.rows - 1), dy.rowRange(0, gray.rows - 1));
+    cv::add(dx, dy, texture);
+    cv::blur(texture, texture, cv::Size(15, 9));
+}
+
+using ToleranceTable = std::array<uint8_t, 256>; // 細かさ → セルの許容差
+
+ToleranceTable makeToleranceTable(int tolerance, bool by_texture) {
+    ToleranceTable table;
+    for (int i = 0; i < 256; ++i) {
+        const double scale = by_texture ? std::clamp(i / TEXTURE_REFERENCE, SMOOTH_TOLERANCE_SCALE,
+                                                     TEXTURE_TOLERANCE_SCALE) : 1.0;
+        const int value = static_cast<int>(tolerance * scale + 0.5);
+        table[i] = static_cast<uint8_t>(tolerance == 0 ? 0 : std::clamp(value, 1, 255));
+    }
+    return table;
+}
+
+// 1行分の変換。行ごとに独立（SGR状態は行頭で不明扱い）なので並列に実行できる。
+class RowEncoder {
+public:
+    // textureが空なら全セルに一様な許容差を使う
+    void encode(const cv::Mat& frame, int row, CellColor* screen, std::string& out,
+                const cv::Mat& texture, const ToleranceTable& table) {
+        out.clear();
+        const int cols = frame.cols;
+        top_.resize(cols); bottom_.resize(cols); changed_.resize(cols); tolerance_.resize(cols);
+        const uint8_t* detail = texture.empty() ? nullptr : texture.ptr<uint8_t>(2 * row);
+        const uint8_t* top = frame.ptr<uint8_t>(2 * row);
+        const uint8_t* bottom = 2 * row + 1 < frame.rows ? frame.ptr<uint8_t>(2 * row + 1) : nullptr;
+        for (int c = 0; c < cols; ++c) {
+            top_[c] = packBgr(top + c * 3);
+            bottom_[c] = bottom ? packBgr(bottom + c * 3) : 0;
+            tolerance_[c] = table[detail ? detail[c] : 0];
+            changed_[c] = !(colorsNear(screen[c].fg, top_[c], tolerance_[c]) &&
+                            colorsNear(screen[c].bg, bottom_[c], tolerance_[c]));
         }
-        
-        // 上下同色の場合: スペース+背景色のみ（前景色不要）
-        if (fg == bg) {
-            if (bg != prev_bg) {
-                appendBg(line, (bg >> 16) & 0xFF, (bg >> 8) & 0xFF, bg & 0xFF);
-                prev_bg = bg;
+        uint32_t sgr_fg = UNDRAWN, sgr_bg = UNDRAWN;
+        int cursor_col = -1;
+        for (int c = 0; c < cols; ++c) {
+            if (!changed_[c]) continue; // screenは更新せず、画面の色と比較し続ける
+            const uint32_t fg = top_[c], bg = bottom_[c];
+            const int tolerance = tolerance_[c];
+            if (cursor_col < 0) {
+                appendCursorMove(out, row + 1, c + 1);
+            } else if (c > cursor_col) {
+                out.append("\033[");
+                if (c - cursor_col > 1) appendNumber(out, c - cursor_col);
+                out.push_back('C');
             }
-            line.push_back(' ');
-            prev_fg = 0xFFFFFFFF;
+            cursor_col = c + 1;
+            const bool bg_reusable = colorsNear(sgr_bg, bg, tolerance);
+            if (fg == bg || (bg_reusable && colorsNear(sgr_bg, fg, tolerance))) {
+                if (!bg_reusable) {
+                    sgr_bg = pickColor(c, bottom_, false);
+                    // 平均色へ寄せても上下同色なので両方が許容差内に収まる
+                    appendSgr(out, 0, false, sgr_bg, true);
+                }
+                out.push_back(' '); // スペースでは前景色のSGR状態を変えない
+                screen[c] = {sgr_bg, sgr_bg};
+                continue;
+            }
+            const bool fg_reusable = colorsNear(sgr_fg, fg, tolerance);
+            if (!(fg_reusable && bg_reusable) && colorsNear(sgr_fg, bg, tolerance) &&
+                colorsNear(sgr_bg, fg, tolerance)) {
+                out.append(LOWER_BLOCK, 3); // 上下が入れ替わっただけなら色指定は不要
+                screen[c] = {sgr_bg, sgr_fg};
+                continue;
+            }
+            if (!fg_reusable) sgr_fg = pickColor(c, top_, true);
+            if (!bg_reusable) sgr_bg = pickColor(c, bottom_, false);
+            appendSgr(out, sgr_fg, !fg_reusable, sgr_bg, !bg_reusable);
+            out.append(HALF_BLOCK, 3);
+            screen[c] = {sgr_fg, sgr_bg}; // 目標色ではなく実際に出した色を記録する
+        }
+    }
+
+private:
+    static constexpr int LOOKAHEAD = 48;
+
+    // cから先のセルを、許容差を守ったまま最も長く1色で塗れる色（区間の平均）を選ぶ
+    uint32_t pickColor(int c, const std::vector<uint32_t>& colors, bool is_fg) const {
+        if (tolerance_[c] == 0) return colors[c];
+        int low[3] = {0, 0, 0}, high[3] = {255, 255, 255}, sum[3] = {0, 0, 0}, count = 0;
+        const int end = std::min(static_cast<int>(colors.size()), c + LOOKAHEAD);
+        for (int j = c; j < end; ++j) {
+            // 描かないセルと、前景色を使わないスペースは制約にならない
+            if (!changed_[j] || (is_fg && top_[j] == bottom_[j])) continue;
+            int new_low[3], new_high[3];
+            bool fits = true;
+            for (int k = 0; k < 3; ++k) {
+                const int value = channelOf(colors[j], k);
+                new_low[k] = std::max(low[k], value - tolerance_[j]);
+                new_high[k] = std::min(high[k], value + tolerance_[j]);
+                fits = fits && new_low[k] <= new_high[k];
+            }
+            if (!fits) break;
+            for (int k = 0; k < 3; ++k) {
+                low[k] = new_low[k];
+                high[k] = new_high[k];
+                sum[k] += channelOf(colors[j], k);
+            }
+            ++count;
+        }
+        uint32_t color = 0;
+        for (int k = 0; k < 3; ++k)
+            color |= static_cast<uint32_t>(std::clamp((sum[k] + count / 2) / count, low[k], high[k])) << (8 * k);
+        return color;
+    }
+
+    std::vector<uint32_t> top_, bottom_;
+    std::vector<uint8_t> changed_, tolerance_;
+};
+
+// 画面との差分を生成する。screenには実際に出した色を記録するため、
+// 目標色との誤差は常にそのセルの許容差以内に収まる。
+// texture（computeTextureの結果）を渡すと、許容差を場所ごとに配分する。
+// 戻り値は出力バイト数。limit を超えたら中断し、全行を処理した場合の推定値（必ずlimit超）を返す
+// （screenは途中まで更新済みなので呼び出し側で戻す）。
+size_t encodeCellDiff(const cv::Mat& frame, std::vector<CellColor>& screen,
+                      std::string& out, int tolerance, size_t limit = SIZE_MAX,
+                      const cv::Mat& texture = cv::Mat()) {
+    static thread_local std::vector<std::string> row_outputs; // 行バッファはフレーム間で再利用
+    out.clear();
+    const int rows = (frame.rows + 1) / 2;
+    const size_t cells = static_cast<size_t>(frame.cols) * rows;
+    if (screen.size() != cells) screen.assign(cells, {UNDRAWN, UNDRAWN});
+    if (row_outputs.size() < static_cast<size_t>(rows)) row_outputs.resize(rows);
+    std::vector<std::string>& outputs = row_outputs;
+    const ToleranceTable table = makeToleranceTable(tolerance, !texture.empty());
+    std::atomic<size_t> total{0};
+    std::atomic<int> rows_done{0};
+    // デコーダと端末の分のコアを残す
+    const int threads = std::clamp(omp_get_num_procs() / 3, 1, 6);
+    #pragma omp parallel num_threads(threads) if (cells > 20000)
+    {
+        static thread_local RowEncoder encoder;
+        // 行を交互に割り当て、中断時の推定が画面の一部に偏らないようにする
+        #pragma omp for schedule(static, 1)
+        for (int r = 0; r < rows; ++r) {
+            if (total.load(std::memory_order_relaxed) > limit) continue;
+            encoder.encode(frame, r, &screen[static_cast<size_t>(r) * frame.cols], outputs[r], texture, table);
+            total.fetch_add(outputs[r].size(), std::memory_order_relaxed);
+            rows_done.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    const size_t bytes = total.load();
+    if (bytes > limit) return bytes * rows / rows_done.load(); // rows >= rows_done なので必ずlimit超
+    out.reserve(bytes);
+    for (int r = 0; r < rows; ++r) out.append(outputs[r]);
+    return bytes;
+}
+
+// 端末の実測速度から1フレームで送れる量を決め、その範囲で最も小さい許容差（=高画質）を選ぶ。
+// 超えるフレームだけ許容差を上げ、余裕があれば1段ずつ元の色へ近づける。
+// 粗く描いたセルは、次に低い許容差で比較したとき自然に描き直される。
+class AdaptiveEncoder {
+public:
+    explicit AdaptiveEncoder(double frame_ms) : target_ms_(frame_ms * SEND_TIME_RATIO) {
+        levels_.push_back(COLOR_TOLERANCE);
+        for (int t : {1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 25, 30, 40})
+            if (t > COLOR_TOLERANCE && t < MAX_COLOR_TOLERANCE) levels_.push_back(t);
+        if (MAX_COLOR_TOLERANCE > COLOR_TOLERANCE) levels_.push_back(MAX_COLOR_TOLERANCE);
+    }
+
+    void encode(const cv::Mat& frame, std::vector<CellColor>& screen, std::string& out) {
+        const size_t limit = budget();
+        const size_t start = level_;
+        backup_ = screen;
+        bool texture_ready = false;
+        for (;;) {
+            if (!texture_ready && levels_[level_] > 0) {
+                computeTexture(frame, texture_);
+                texture_ready = true;
+            }
+            const bool last = level_ + 1 == levels_.size();
+            const size_t bytes = encodeCellDiff(frame, screen, out, levels_[level_],
+                                                last ? SIZE_MAX : limit,
+                                                levels_[level_] > 0 ? texture_ : cv::Mat());
+            if (last || bytes <= limit) break;
+            screen = backup_;
+            // 大きく超えるほど一気に上げ、試し直しの回数を抑える
+            const size_t step = bytes > limit * 3 ? 6 : bytes > limit * 1.5 ? 4 : 1;
+            level_ = std::min(level_ + step, levels_.size() - 1);
+        }
+        used_ = levels_[level_];
+        if (level_ > start) {
+            hold_ = HOLD_FRAMES; // 上げた直後は維持し、画質の往復と無駄な試行を防ぐ
+        } else if (hold_ > 0) {
+            --hold_;
+        } else if (level_ > 0 && out.size() < limit * 0.75) {
+            --level_;
+        }
+    }
+
+    // 書き込みスレッドから呼ぶ（encode()と並行してよい）。
+    // バッファに吸収されただけの短い書き込みは端末の速度を表さないため除く
+    void recordWrite(size_t bytes, double ms) {
+        if (ms < 2.0) return;
+        avg_bytes_ += (bytes - avg_bytes_) * 0.1;
+        avg_ms_ += (ms - avg_ms_) * 0.1;
+        bytes_per_ms_.store(avg_bytes_ / avg_ms_, std::memory_order_relaxed);
+    }
+
+    size_t budget() const {
+        return static_cast<size_t>(bytes_per_ms_.load(std::memory_order_relaxed) * target_ms_);
+    }
+    int tolerance() const { return used_; }
+
+private:
+    static constexpr int HOLD_FRAMES = 3;
+    double target_ms_;
+    double avg_bytes_ = 1e6, avg_ms_ = 10; // 初期値は100MB/s。書き込みスレッド専用
+    std::atomic<double> bytes_per_ms_{1e5};
+    std::vector<int> levels_;
+    size_t level_ = 0;
+    int used_ = COLOR_TOLERANCE, hold_ = 0;
+    std::vector<CellColor> backup_;
+    cv::Mat texture_;
+};
+
+bool writeAll(int fd, const char* data, size_t size) {
+    while (size > 0) {
+        const ssize_t written = write(fd, data, size);
+        if (written > 0) {
+            data += written;
+            size -= static_cast<size_t>(written);
+        } else if (written < 0 && errno == EINTR) {
             continue;
+        } else if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd{fd, POLLOUT, 0};
+            int result;
+            do { result = poll(&pfd, 1, -1); } while (result < 0 && errno == EINTR);
+            if (result <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
+        } else {
+            return false;
         }
-        
-        bool fg_changed = (fg != prev_fg);
-        bool bg_changed = (bg != prev_bg);
-        
-        if (fg_changed && bg_changed) {
-            appendFgBg(line, fg_r, fg_g, fg_b, (bg >> 16) & 0xFF, (bg >> 8) & 0xFF, bg & 0xFF);
-            prev_fg = fg;
-            prev_bg = bg;
-        } else if (fg_changed) {
-            appendFg(line, fg_r, fg_g, fg_b);
-            prev_fg = fg;
-        } else if (bg_changed) {
-            appendBg(line, (bg >> 16) & 0xFF, (bg >> 8) & 0xFF, bg & 0xFF);
-            prev_bg = bg;
-        }
-        
-        line.append(HALF_BLOCK, 3);
     }
-    // 最終行以外は改行不要（display_thread で行単位に直接処理するため）
-    (void)total_out_rows;
+    return true;
 }
 
-// modify: 各行を output[] に直接書き込む。連結は行わない（ゼロコピー渡し）
-void modify(const cv::Mat& image, std::vector<std::string>& output) {
-    const int out_rows = (image.rows + 1) / 2;
-    if (static_cast<int>(output.size()) != out_rows) {
-        output.resize(out_rows);
-    }
-    
-    #pragma omp parallel for schedule(static)
-    for (int i = 0; i < out_rows; ++i) {
-        processHalfBlockRow(image, i, out_rows, output);
-    }
+// -ffast-mathでも外部入力のNaN/Infを確実に判定する
+inline bool finiteSeconds(double value) {
+    uint64_t bits;
+    static_assert(sizeof(bits) == sizeof(value), "double must be 64-bit");
+    std::memcpy(&bits, &value, sizeof(bits));
+    return (bits & UINT64_C(0x7FF0000000000000)) != UINT64_C(0x7FF0000000000000);
 }
 
-int main() {
+// steady時計を基準とし、粗い音声offsetは補正のみに使用する
+class MediaClock {
+public:
+    MediaClock(std::chrono::steady_clock::time_point start, double speed)
+        : anchor_(start), speed_(speed) {}
+
+    double update(std::chrono::steady_clock::time_point now, bool audio_playing, double audio_seconds) {
+        double current = media_ + std::chrono::duration<double>(now - anchor_).count() * speed_;
+        if (audio_playing && finiteSeconds(audio_seconds)) {
+            const double diff = audio_seconds - current;
+            if (std::abs(diff) > 0.100) {
+                const int direction = diff > 0 ? 1 : -1;
+                large_count_ = direction == large_direction_ ? large_count_ + 1 : 1;
+                large_direction_ = direction;
+                if (large_count_ >= 5) {
+                    current += diff;
+                    large_count_ = 0;
+                }
+            } else {
+                large_count_ = 0;
+                current += diff * 0.05;
+            }
+        } else {
+            large_count_ = 0;
+        }
+        media_ = std::max(media_, current); // 音声補正でもメディア時刻は逆行させない
+        anchor_ = now;
+        return media_;
+    }
+
+    std::chrono::steady_clock::time_point timeFor(double media_seconds) const {
+        return anchor_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>((media_seconds - media_) / speed_));
+    }
+
+private:
+    std::chrono::steady_clock::time_point anchor_;
+    double speed_, media_ = 0;
+    int large_count_ = 0, large_direction_ = 0;
+};
+
+// 絶対パスとstatの整数値を保存し、mtimeのナノ秒精度を失わない。
+bool sourceSignature(const std::string& source, std::string& signature) {
+    struct stat st{};
+    if (stat(source.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    signature = fmt::format("{}\n{}\n{}.{:09}\n", source, st.st_size,
+                            st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
+    return true;
+}
+
+bool regularFile(const char* path) {
+    struct stat st{};
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+bool extractAudio(const std::string& source, const char* destination) {
+    // fork前に引数を用意し、子ではasync-signal-safeな操作だけを行う。
+    const char* args[] = {"ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+                          "-i", source.c_str(), "-map", "0:a:0", "-vn",
+                          destination, nullptr};
+    const pid_t child = fork();
+    if (child < 0) return false;
+    if (child == 0) {
+        const int input = open("/dev/null", O_RDONLY);
+        if (input < 0 || dup2(input, STDIN_FILENO) < 0) _exit(126);
+        if (input != STDIN_FILENO) close(input);
+        execvp(args[0], const_cast<char* const*>(args));
+        _exit(127);
+    }
+    int status = 0;
+    pid_t result;
+    do { result = waitpid(child, &status, 0); } while (result < 0 && errno == EINTR);
+    return result == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+// falseなら呼び出し側は古いoutput.wavを開いてはいけない。
+bool prepareAudio(const std::string& source) {
+    std::string signature;
+    if (!sourceSignature(source, signature)) {
+        fmt::print(stderr, "[WARNING] Cannot stat audio source; continuing silently.\n");
+        return false;
+    }
+    std::ifstream record("output_wav_source.txt", std::ios::binary);
+    const std::string cached((std::istreambuf_iterator<char>(record)), {});
+    if (record && cached == signature && regularFile("output.wav")) return true;
+
+    // WAVの置換後に古い記録が残らないよう、先に無効化する。
+    if (unlink("output_wav_source.txt") != 0 && errno != ENOENT) {
+        fmt::print(stderr, "[WARNING] Cannot invalidate audio cache; continuing silently.\n");
+        return false;
+    }
+    char temporary[] = "output.XXXXXX.wav";
+    const int fd = mkstemps(temporary, 4);
+    if (fd < 0) {
+        fmt::print(stderr, "[WARNING] Cannot create temporary WAV; continuing silently.\n");
+        return false;
+    }
+    close(fd);
+    std::string current_signature;
+    if (!extractAudio(source, temporary) || !regularFile(temporary) ||
+        !sourceSignature(source, current_signature) || current_signature != signature ||
+        rename(temporary, "output.wav") != 0) {
+        unlink(temporary);
+        fmt::print(stderr, "[WARNING] Audio extraction failed or source changed (possibly no audio); continuing silently.\n");
+        return false;
+    }
+    // 記録はWAVのrename成功後にだけ書く。書けなければ次回は再抽出。
+    bool recorded = false;
+    {
+        std::ofstream output("output_wav_source.txt", std::ios::binary | std::ios::trunc);
+        output << signature;
+        output.close();
+        recorded = bool(output);
+    }
+    if (!recorded) {
+        unlink("output_wav_source.txt");
+        fmt::print(stderr, "[WARNING] Cannot record audio cache source; next run will extract again.\n");
+    }
+    return true;
+}
+
+// read直後のPOS_MSECを先頭基準にする。不正・停滞・逆行は直近の間隔で補完。
+class FrameTimeline {
+public:
+    explicit FrameTimeline(double fps) : step_(1.0 / fps) {}
+    double next(double milliseconds) {
+        const double raw = milliseconds / 1000.0;
+        const bool valid = finiteSeconds(raw) && raw >= 0;
+        if (first_) {
+            first_ = false;
+            origin_ = valid ? raw : 0;
+            return previous_ = 0;
+        }
+        const double normalized = raw - origin_;
+        if (valid && finiteSeconds(normalized) && normalized > previous_) {
+            intervals_[interval_count_++ % intervals_.size()] = normalized - previous_;
+            previous_ = normalized;
+        } else {
+            previous_ += fallbackStep();
+        }
+        return previous_;
+    }
+private:
+    // OpenCVは終端でデコーダに残ったフレームの時刻を0で返す。可変fpsでは平均fpsと
+    // 実間隔が大きく違うため、直近の実間隔の中央値で補う（単発の長い静止に影響されない）。
+    double fallbackStep() const {
+        if (interval_count_ < intervals_.size()) return step_;
+        auto sorted = intervals_;
+        std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
+        return sorted[sorted.size() / 2];
+    }
+    double step_, origin_ = 0, previous_ = 0;
+    std::array<double, 9> intervals_{};
+    size_t interval_count_ = 0;
+    bool first_ = true;
+};
+
+int main(int argc, char* argv[]) {
+    std::signal(SIGPIPE, SIG_IGN); // 閉じたパイプもwriteAllのエラーとして扱う
     // stdoutがパイプの場合のみバッファ容量を増やす (TTY接続時はエラーを無視)
     fcntl(STDOUT_FILENO, F_SETPIPE_SZ, 1048576);
 
-    // WAV抽出 と MJPEGトランスコードを並列実行
-    std::thread t_wav;
-    std::thread t_mjpeg;
-
-    if (access("output.wav", F_OK) != 0) {
-        std::string cmd = fmt::format("ffmpeg -y -i '{}' -vn output.wav -loglevel quiet", FILENAME);
-        t_wav = std::thread([cmd]() { system(cmd.c_str()); });
-        fmt::print(stderr, "[INFO] WAV extraction started...\n");
+    std::error_code path_error;
+    const auto source_path = std::filesystem::absolute(argc > 1 ? argv[1] : FILENAME, path_error);
+    if (path_error) {
+        fmt::print(stderr, "Error: Could not resolve video path: {}\n", path_error.message());
+        return 1;
     }
-
-    if (access(FILENAME_MJPEG.c_str(), F_OK) != 0) {
-        // -q:v 3 = 高品質MJPEG（1が最高、31が最低）
-        std::string cmd = fmt::format(
-            "ffmpeg -y -i '{}' -vcodec mjpeg -q:v 3 -an '{}' -loglevel quiet",
-            FILENAME, FILENAME_MJPEG);
-        t_mjpeg = std::thread([cmd]() { system(cmd.c_str()); });
-        fmt::print(stderr, "[INFO] MJPEG transcoding started (this may take a moment)...\n");
+    const std::string source = source_path.string();
+    cv::VideoCapture vidObj;
+    cv::Mat first_frame;
+    double first_msec = 0;
+    try {
+        if (!vidObj.open(source)) {
+            fmt::print(stderr, "Error: Could not open file: {}\n", source);
+            return 1;
+        }
+        const bool read = vidObj.read(first_frame);
+        first_msec = vidObj.get(cv::CAP_PROP_POS_MSEC);
+        if (!read || first_frame.empty()) {
+            fmt::print(stderr, "Error: Could not read first video frame: {}\n", source);
+            return 1;
+        }
+    } catch (const cv::Exception& error) {
+        fmt::print(stderr, "Error: Could not decode video: {}\n", error.what());
+        return 1;
     }
-
-    // 両方の変換が完了するまで待機
-    if (t_wav.joinable())   t_wav.join();
-    if (t_mjpeg.joinable()) {
-        t_mjpeg.join();
-        fmt::print(stderr, "[INFO] MJPEG transcoding done.\n");
-    }
-
-    // MJPEGファイルが存在する場合はそちらを使用（H264より高速デコード）
-    const std::string play_file = (access(FILENAME_MJPEG.c_str(), F_OK) == 0)
-                                  ? FILENAME_MJPEG : FILENAME;
-    fmt::print(stderr, "[INFO] Using: {}\n", play_file);
-
-    cv::VideoCapture vidObj(play_file);
     std::ios_base::sync_with_stdio(false);
     std::cin.tie(nullptr);
-    if (!vidObj.isOpened()) {
-        fmt::print(stderr, "Error: Could not open file\n");
-        return -1;
-    }
-    
+
     // ターミナルサイズに合わせた解像度を計算
-    const int term_h = getTermHeight() - 1;  // 最終行を使わない（スクロール防止）
+    const int term_h = std::max(1, getTermHeight() - 1);  // 最終行を使わない（スクロール防止）
     const int term_w = getTermWidth();
     
     // 右端の描画破綻を避けるため、1カラム分の安全マージンを確保
@@ -381,224 +714,212 @@ int main() {
     // 描画幅上限を適用（ターミナル幅との小さい方）
     const int effective_w = std::min(safe_term_w, MAX_RENDER_WIDTH);
     
-    // 動画のアスペクト比からターミナルにフィットするサイズを決定
-    const float video_aspect = static_cast<float>(vidObj.get(cv::CAP_PROP_FRAME_WIDTH))
-                             / static_cast<float>(vidObj.get(cv::CAP_PROP_FRAME_HEIGHT));
-    
-    int target_h, target_w;
-    // ハーフブロック: 1ターミナル行=2ピクセル行なので画像高さはterm_h*2
-    target_h = term_h * 2;
-    target_w = static_cast<int>(video_aspect * term_h * FONT_CORRECTION);
-    // 描画幅上限に収まらなければ幅基準に切り替え
-    if (target_w > effective_w) {
-        target_w = effective_w;
-        int display_rows = static_cast<int>(target_w / (video_aspect * FONT_CORRECTION));
-        target_h = display_rows * 2;
-    }
-    
+    // 回転メタデータ適用後のデコード画像を基準にし、整数変換前に上限を適用。
+    const double cell_aspect = double(first_frame.cols) / first_frame.rows * FONT_CORRECTION;
+    const int target_w = std::clamp(static_cast<int>(std::min(double(effective_w),
+                                                            cell_aspect * term_h)), 1, effective_w);
+    const int render_rows = std::clamp(static_cast<int>(std::min(double(term_h),
+                                                               target_w / cell_aspect)), 1, term_h);
+    const int target_h = render_rows * 2;
+
     fmt::print(stderr, "Terminal: {}x{}, Render: {}x{} (display: {}x{})\n",
                term_w, term_h + 1, target_w, target_h, target_w, (target_h + 1) / 2);
     
     const int display_rows_count = (target_h + 1) / 2;
-    const size_t bytes_per_row = static_cast<size_t>(target_w) * 20; // 最大見積もり
-
-    SpscFrameRing frame_ring(FRAME_RING_CAPACITY);
-    frame_ring.reserve_all(static_cast<size_t>(display_rows_count), bytes_per_row);
-
-    std::atomic<bool> producer_done{false};
-    int frame_count = static_cast<int>(vidObj.get(cv::CAP_PROP_FRAME_COUNT));
-    cv::Mat image;
-    FILE *fp;
-    fp = fopen("output.txt", "w");
-    float fps = vidObj.get(cv::CAP_PROP_FPS) * speed;
-    
+    SpscRing<TimedFrame> frame_ring(FRAME_RING_CAPACITY);
+    frame_ring.init_all([&](TimedFrame& frame) { frame.image.create(target_h, target_w, CV_8UC3); });
+    FILE* fp = fopen("output.txt", "w");
+    if (!fp) {
+        fmt::print(stderr, "Error opening log file\n");
+        return -1;
+    }
+    std::unique_ptr<sf::Music> music;
+    if (prepareAudio(source)) {
+        music = std::make_unique<sf::Music>();
+        if (!music || !music->openFromFile("output.wav")) {
+            fmt::print(stderr, "[WARNING] Cannot open extracted audio; continuing silently.\n");
+            music.reset();
+        } else {
+            music->setPitch(speed);
+            music->setVolume(volume);
+        }
+    }
+    double fps = vidObj.get(cv::CAP_PROP_FPS);
+    if (!finiteSeconds(fps) || fps <= 0) fps = 30;
+    const double frame_count = vidObj.get(cv::CAP_PROP_FRAME_COUNT);
     fmt::print(fp, "[CONFIG] term={}x{} render={}x{} display_rows={} fps={:.1f}\n",
                term_w, term_h + 1, target_w, target_h, display_rows_count, fps);
-    
-    std::thread cv_thred([&frame_count, &frame_ring, &vidObj, &image, &producer_done, &fp, fps, target_h, target_w](){
-        const double sleep = 1.0 / (fps * 1.25);
-        const int pass_time_count = 100;
-        // output はリングのスロットと swap するので、ここで行バッファを持つ
-        std::vector<std::string> output;
-        cv::Mat resized_image;
-        for (size_t i = 0; i < static_cast<size_t>(frame_count); ++i) {
-            auto start_time = std::chrono::high_resolution_clock::now();
-            if (!vidObj.read(image)) break;
-            resize(image, resized_image, target_h, target_w);
-            // 行ベクタに直接書き込む（連結なし）
-            modify(resized_image, output);
-            if (!output.empty()) {
+
+    std::atomic<bool> producer_done{false}, stop_requested{false};
+    std::thread cv_thred([&]() {
+        cv::Mat image;
+        std::swap(image, first_frame); // 寸法確認に使った先頭フレームも必ず投入する。
+        TimedFrame output;
+        output.image.create(target_h, target_w, CV_8UC3);
+        FrameTimeline timeline(fps);
+        double raw_msec = first_msec;
+        size_t index = 0;
+        try {
+            while (!stop_requested.load(std::memory_order_acquire)) {
+                output.pts = timeline.next(raw_msec);
+                output.index = index++;
+                resize(image, output.image, target_h, target_w);
                 while (!frame_ring.try_push(output)) {
+                    if (stop_requested.load(std::memory_order_acquire)) break;
                     std::this_thread::sleep_for(std::chrono::microseconds(200));
                 }
-                // try_push後、output はリングから戻ってきた空きスロットになる
-                // （行バッファは再利用される）
+                if (stop_requested.load(std::memory_order_acquire)) break;
+                const bool read = vidObj.read(image);
+                raw_msec = vidObj.get(cv::CAP_PROP_POS_MSEC);
+                if (!read || image.empty()) break;
             }
-            auto end_time = std::chrono::high_resolution_clock::now();
-            std::chrono::duration<double> elapsed_time = end_time - start_time;
-            double sleep_time = sleep - elapsed_time.count();
-            if (sleep_time > 0 && i > static_cast<size_t>(pass_time_count)) {
-                std::this_thread::sleep_for(std::chrono::duration<double>(sleep_time));
-                if (is_debug){
-                    fmt::print(fp, "[INFO] process_frame = {}, elapsed_time = {:.6f}, sleep_time = {:.6f}\n", i, elapsed_time.count(), sleep_time);
-                }
-            } else {
-                if(i > static_cast<size_t>(pass_time_count)){
-                    fmt::print(fp, "[WARNING] process_frame = {}, elapsed_time = {:.6f}, sleep_time = {:.6f}\n", i, elapsed_time.count(), sleep_time);
-                }
-            }
+        } catch (const cv::Exception& error) {
+            fmt::print(stderr, "[WARNING] Video decoding stopped: {}\n", error.what());
         }
         vidObj.release();
         producer_done.store(true, std::memory_order_release);
-        if (is_debug){
-            fmt::print(fp, "end_cv2\n");
-        }
     });
 
-    // wav/mjpeg スレッドは起動直後に join 済みなので不要
     if (sleep_value > 0) {
-        const size_t prebuffer = std::min<size_t>(120, static_cast<size_t>(frame_count / sleep_value));
+        const size_t prebuffer = static_cast<size_t>(std::max(0.0, std::min(
+            {120.0, frame_count / sleep_value, double(FRAME_RING_CAPACITY - 1)})));
         while (frame_ring.size_approx() < prebuffer && !producer_done.load(std::memory_order_acquire)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
     }
-    // カーソル非表示 & 画面クリア & スクロール防止
-    system("clear");
-    int display_rows = display_rows_count;
-    printf("\033[?25l");              // カーソル非表示
-    printf("\033[1;%dr", display_rows); // スクロール領域を表示行数に制限
-    printf("\033[?7l");               // 自動折り返し無効
-    fflush(stdout);
-    sf::Music music;
-    if (!music.openFromFile("output.wav")) {
-        fmt::print(stderr, "Error loading audio file\n");
-        return -1;
-    }
-    music.setPitch(speed);
-    music.setVolume(volume);
-    auto start_time = std::chrono::high_resolution_clock::now();
-    music.play();
-    
-    std::thread display_thread([&frame_ring, &producer_done, fps, frame_count, display_rows, &fp, &start_time]() {
-        const int max_frame = frame_count - 2;
-        double sleep = 1.0 / fps;
-        size_t displayed = 0;
+    // カーソル非表示・画面クリア・自動折り返し無効
+    const std::string setup = fmt::format("\033[0m\033[2J\033[H\033[?25l\033[1;{}r\033[?7l", display_rows_count);
+    if (!writeAll(STDOUT_FILENO, setup.data(), setup.size())) stop_requested.store(true);
+    const auto start_time = std::chrono::steady_clock::now();
+    if (music) music->play();
 
-        // ring から受け取る行ベクタ（swap で使い回し）
-        std::vector<std::string> cur_frame;
-        std::vector<std::string> dropped_frame;
+    // 変換と書き込みを別スレッドに分け、端末が書き込みを受けている間に次を変換する。
+    // 差分は直前に変換したフレームが基準なので、変換後のパケットは捨てずに必ず順番に書く。
+    // コマ落ちの判断は変換前だけで行う。
+    SpscRing<EncodedFrame> packet_ring(2); // 待機は1枚まで（溜めると遅れの判断が古くなる）
+    std::atomic<bool> encoder_done{false};
+    AdaptiveEncoder encoder(1000.0 / (fps * speed));
+    MediaClock clock(start_time, speed);
+    std::mutex clock_mutex; // clockとmusicの参照を2スレッドで共有する
+    const auto updateClock = [&]() {
+        std::lock_guard<std::mutex> lock(clock_mutex);
+        return clock.update(std::chrono::steady_clock::now(),
+                            music && music->getStatus() == sf::Music::Playing,
+                            music ? music->getPlayingOffset().asSeconds() : 0);
+    };
 
-        // 前フレームの行内容（差分検出用）
-        std::vector<std::string> prev_rows(static_cast<size_t>(display_rows));
-
+    std::thread encode_thread([&]() {
+        TimedFrame cur_frame, next_frame;
+        cur_frame.image.create(target_h, target_w, CV_8UC3);
+        next_frame.image.create(target_h, target_w, CV_8UC3);
+        bool pending = false;
+        std::vector<CellColor> screen(static_cast<size_t>(target_w) * display_rows_count,
+                                      {UNDRAWN, UNDRAWN});
         std::string patch;
-        patch.reserve(static_cast<size_t>(display_rows) * 20 * 1653); // 概算
-
-        static const char SYNC_BEGIN[] = "\033[?2026h";
-        static const char SYNC_END[]   = "\033[?2026l";
-
-        while (displayed < static_cast<size_t>(max_frame)) {
-            auto frame_start_time = std::chrono::high_resolution_clock::now();
-            auto current_time = std::chrono::high_resolution_clock::now();
-            std::chrono::duration<double> elapsed_time = current_time - start_time;
-            const size_t expected_frame_index = static_cast<size_t>(std::max(0, static_cast<int>(elapsed_time.count() * fps)));
-
-            size_t queue_depth_after_pop = 0;
-            // 遅延フレームをスキップ
-            while (displayed < expected_frame_index && frame_ring.size_approx() > 1) {
-                if (!frame_ring.try_pop(dropped_frame)) {
-                    break;
-                }
-                ++displayed;
-            }
-
-            // 次フレームを取得
-            while (!frame_ring.try_pop(cur_frame)) {
+        EncodedFrame output;
+        size_t dropped = 0;
+        int last_height = term_h + 1, last_width = term_w;
+        while (!stop_requested.load(std::memory_order_acquire)) {
+            if (pending) {
+                std::swap(cur_frame, next_frame);
+                pending = false;
+            } else if (!frame_ring.try_pop(cur_frame)) {
+                // doneの公開後、最後のpushを必ず再確認する
                 if (producer_done.load(std::memory_order_acquire)) {
+                    if (!frame_ring.try_pop(cur_frame)) break;
+                } else {
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                    continue;
+                }
+            }
+            const double media_now = updateClock();
+            // 先頭を必ず表示する。次の提示時刻が到来済みの場合だけ現在を破棄。
+            while (cur_frame.index != 0 && cur_frame.pts < media_now && frame_ring.try_pop(next_frame)) {
+                if (next_frame.pts > media_now) {
+                    pending = true;
                     break;
                 }
+                std::swap(cur_frame, next_frame);
+                ++dropped;
+            }
+            const int height = getTermHeight(), width = getTermWidth();
+            const bool resized = height != last_height || width != last_width;
+            if (resized) {
+                std::fill(screen.begin(), screen.end(), CellColor{UNDRAWN, UNDRAWN});
+                last_height = height;
+                last_width = width;
+            }
+            const auto encode_start = std::chrono::steady_clock::now();
+            output.budget = encoder.budget();
+            encoder.encode(cur_frame.image, screen, patch);
+            output.packet.clear();
+            if (!patch.empty() || resized) {
+                output.packet.append("\033[?2026h");
+                if (resized) output.packet.append("\033[0m\033[2J");
+                output.packet.append(patch);
+                output.packet.append("\033[?2026l");
+            }
+            output.encode_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - encode_start).count();
+            output.pts = cur_frame.pts;
+            output.index = cur_frame.index;
+            output.patch_bytes = patch.size();
+            output.dropped = dropped;
+            output.tolerance = encoder.tolerance();
+            while (!packet_ring.try_push(output)) {
+                if (stop_requested.load(std::memory_order_acquire)) break;
                 std::this_thread::sleep_for(std::chrono::microseconds(200));
             }
-
-            if (cur_frame.empty() && producer_done.load(std::memory_order_acquire)) {
-                break;
-            }
-
-            queue_depth_after_pop = frame_ring.size_approx();
-
-            if (!cur_frame.empty()) {
-                patch.clear();
-
-                const size_t render_rows = static_cast<size_t>(display_rows);
-                const size_t n = std::min(render_rows, cur_frame.size());
-
-                // 行ベクタを直接使用（splitFrameRows不要）
-                for (size_t r = 0; r < n; ++r) {
-                    const std::string& cur = cur_frame[r];
-                    std::string& prev = prev_rows[r];
-                    const bool changed =
-                        (cur.size() != prev.size()) ||
-                        (cur.size() > 0 && std::memcmp(cur.data(), prev.data(), cur.size()) != 0);
-
-                    if (changed) {
-                        appendCursorMove(patch, static_cast<int>(r + 1));
-                        patch.append(cur.data(), cur.size());
-                        // 行の長さが縮んだ場合のみ EOL まで消去
-                        if (cur.size() < prev.size()) {
-                            patch.append("\033[0m\033[K", 7);
-                        }
-                        prev = cur; // string の代入（行サイズは安定しているので再確保は稀）
-                    }
-                }
-
-                for (size_t r = n; r < render_rows; ++r) {
-                    if (!prev_rows[r].empty()) {
-                        appendCursorMove(patch, static_cast<int>(r + 1));
-                        patch.append("\033[K", 3);
-                        prev_rows[r].clear();
-                    }
-                }
-
-                if (!patch.empty()) {
-                    // writev でゼロコピー送信
-                    struct iovec iov[3];
-                    iov[0].iov_base = const_cast<char*>(SYNC_BEGIN);
-                    iov[0].iov_len  = 8;
-                    iov[1].iov_base = const_cast<char*>(patch.c_str());
-                    iov[1].iov_len  = patch.size();
-                    iov[2].iov_base = const_cast<char*>(SYNC_END);
-                    iov[2].iov_len  = 8;
-                    writev(STDOUT_FILENO, iov, 3);
-                }
-            } else {
-                fmt::print(fp, "[WARNING] empty frame, queue_depth = {}\n", queue_depth_after_pop);
-            }
-
-            ++displayed;
-            auto frame_end_time = std::chrono::high_resolution_clock::now();
-            std::chrono::duration<double> processing_time = frame_end_time - frame_start_time;
-            double sleep_time = sleep - processing_time.count();
-            if (sleep_time > 0) {
-                if (is_debug){
-                    fmt::print(fp, "[INFO] display_frame = {}, processing_time = {:.6f}, sleep_time = {:.6f}, queue_depth = {}\n", displayed, processing_time.count(), sleep_time, queue_depth_after_pop);
-                }
-                std::this_thread::sleep_for(std::chrono::duration<double>(sleep_time));
-            } else {
-                fmt::print(fp, "[WARNING] display_frame = {}, processing_time = {:.6f}, sleep_time = {:.6f}, queue_depth = {}\n", displayed, processing_time.count(), sleep_time, queue_depth_after_pop);
-            }
         }
+        encoder_done.store(true, std::memory_order_release);
+    });
+
+    std::thread display_thread([&]() {
+        EncodedFrame frame;
+        size_t displayed = 0, total_bytes = 0;
+        double total_write_ms = 0, max_write_ms = 0;
+        while (!stop_requested.load(std::memory_order_acquire)) {
+            if (!packet_ring.try_pop(frame)) {
+                if (encoder_done.load(std::memory_order_acquire)) {
+                    if (!packet_ring.try_pop(frame)) break;
+                } else {
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                    continue;
+                }
+            }
+            std::chrono::steady_clock::time_point deadline;
+            {
+                std::lock_guard<std::mutex> lock(clock_mutex);
+                deadline = clock.timeFor(frame.pts);
+            }
+            std::this_thread::sleep_until(deadline);
+            const double display_media = updateClock();
+            const auto write_start = std::chrono::steady_clock::now();
+            const bool written = writeAll(STDOUT_FILENO, frame.packet.data(), frame.packet.size());
+            const double write_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - write_start).count();
+            encoder.recordWrite(frame.packet.size(), write_ms);
+            ++displayed;
+            total_bytes += frame.patch_bytes;
+            total_write_ms += write_ms;
+            max_write_ms = std::max(max_write_ms, write_ms);
+            if (is_debug) fmt::print(fp, "[DISPLAY] frame={} pts={:.6f} media={:.6f} patch_bytes={} write_ms={:.3f} drops={} tol={} budget={} encode_ms={:.3f}\n",
+                                     frame.index, frame.pts, display_media, frame.patch_bytes, write_ms, frame.dropped,
+                                     frame.tolerance, frame.budget, frame.encode_ms);
+            if (!written) break;
+        }
+        stop_requested.store(true, std::memory_order_release);
+        if (is_debug) fmt::print(fp, "[TOTAL] avg_KB/frame={:.3f} avg_write_ms={:.3f} max_write_ms={:.3f} drops={}\n",
+                                 displayed ? double(total_bytes) / displayed / 1024 : 0,
+                                 displayed ? total_write_ms / displayed : 0, max_write_ms, frame.dropped);
     });
 
     display_thread.join();
+    encode_thread.join();
     cv_thred.join();
-    music.stop();
-    printf("\033[?25h");  // カーソル再表示
-    printf("\033[r");     // スクロール領域リセット
-    printf("\033[?7h");   // 自動折り返し復帰
-    printf("\033[0m");    // 色リセット
-    fflush(stdout);
-    system("clear");
-    fmt::print("end_display\n");
+    if (music) music->stop();
+    const std::string restore = "\033[?2026l\033[?25h\033[r\033[?7h\033[0m\033[2J\033[H";
+    writeAll(STDOUT_FILENO, restore.data(), restore.size());
     fmt::print(fp, "end\n");
     fclose(fp);
     return 0;
