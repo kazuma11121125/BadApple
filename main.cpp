@@ -43,6 +43,22 @@ constexpr size_t FRAME_RING_CAPACITY = 64; // SPSCリングバッファ容量
 
 const bool is_debug = true; // デバッグモード
 
+// 全スレッド共通の停止要求。シグナルハンドラからも設定する
+std::atomic<bool> stop_requested{false};
+static_assert(std::atomic<bool>::is_always_lock_free, "シグナルハンドラで使うためロックフリーが必要");
+volatile std::sig_atomic_t received_signal = 0;
+
+// 1回目は通常の終了処理で端末の設定を戻す。端末が詰まって終われないときは2回目で強制終了する。
+extern "C" void handleStopSignal(int signal_number) {
+    if (received_signal != 0) {
+        std::signal(signal_number, SIG_DFL);
+        std::raise(signal_number);
+        return;
+    }
+    received_signal = signal_number;
+    stop_requested.store(true);
+}
+
 struct TimedFrame {
     cv::Mat image;
     double pts = 0;
@@ -674,6 +690,7 @@ private:
 
 int main(int argc, char* argv[]) {
     std::signal(SIGPIPE, SIG_IGN); // 閉じたパイプもwriteAllのエラーとして扱う
+    for (int signal_number : {SIGINT, SIGTERM, SIGHUP}) std::signal(signal_number, handleStopSignal);
     // stdoutがパイプの場合のみバッファ容量を増やす (TTY接続時はエラーを無視)
     fcntl(STDOUT_FILENO, F_SETPIPE_SZ, 1048576);
 
@@ -750,7 +767,13 @@ int main(int argc, char* argv[]) {
     fmt::print(fp, "[CONFIG] term={}x{} render={}x{} display_rows={} fps={:.1f}\n",
                term_w, term_h + 1, target_w, target_h, display_rows_count, fps);
 
-    std::atomic<bool> producer_done{false}, stop_requested{false};
+    // 音声の準備中に止められたら、画面を操作する前に終わる
+    if (received_signal != 0) {
+        fclose(fp);
+        return 128 + received_signal;
+    }
+
+    std::atomic<bool> producer_done{false};
     std::thread cv_thred([&]() {
         cv::Mat image;
         std::swap(image, first_frame); // 寸法確認に使った先頭フレームも必ず投入する。
@@ -892,7 +915,13 @@ int main(int argc, char* argv[]) {
                 std::lock_guard<std::mutex> lock(clock_mutex);
                 deadline = clock.timeFor(frame.pts);
             }
-            std::this_thread::sleep_until(deadline);
+            // 静止時間の長い動画でもすぐ止まれるよう、細かく区切って待つ
+            while (!stop_requested.load(std::memory_order_acquire)) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) break;
+                std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(50)));
+            }
+            if (stop_requested.load(std::memory_order_acquire)) break;
             const double display_media = updateClock();
             const auto write_start = std::chrono::steady_clock::now();
             const bool written = writeAll(STDOUT_FILENO, frame.packet.data(), frame.packet.size());
@@ -922,5 +951,5 @@ int main(int argc, char* argv[]) {
     writeAll(STDOUT_FILENO, restore.data(), restore.size());
     fmt::print(fp, "end\n");
     fclose(fp);
-    return 0;
+    return received_signal != 0 ? 128 + received_signal : 0;
 }
